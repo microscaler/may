@@ -5,6 +5,10 @@ use crate::coroutine_impl::CoroutineImpl;
 
 use std::sync::Arc;
 
+/// The shared slot of one suspended io wait: an event, a cancellation and the timer armed for that wait all take the
+/// coroutine from it, so exactly one of them resumes it.
+pub(crate) type WaitCo = Arc<AtomicOption<CoroutineImpl>>;
+
 pub struct AtomicOption<T> {
     inner: AtomicCell<Option<T>>,
 }
