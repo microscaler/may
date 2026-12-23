@@ -37,6 +37,19 @@ type TimerThread = timeout_list::TimerThread<TimerData>;
 
 static mut SCHED: *const Scheduler = std::ptr::null();
 
+/// Run a scheduler thread's endless loop, and end the process if it ever unwinds.
+///
+/// Every socket, timer and queued coroutine is bound to one of these threads for good (a socket by `fd % workers`),
+/// and nothing replaces a dead one: the process would live on with a part of its io never served again. A panic that
+/// gets here comes from the runtime itself (a coroutine's own panic is caught in the coroutine), so its lists can't
+/// be trusted for a restart of the loop either. The panic hook has already printed the message and the backtrace.
+fn run_or_abort(thread: &str, f: impl FnOnce()) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
+        eprintln!("may: the {thread} thread of the scheduler panicked, aborting the process");
+        std::process::abort();
+    }
+}
+
 #[cold]
 fn init_scheduler() {
     let workers = config().get_workers();
@@ -57,7 +70,7 @@ fn init_scheduler() {
         };
 
         let s = unsafe { &*SCHED };
-        s.timer_thread.run(&timer_event_handler);
+        run_or_abort("timer", || s.timer_thread.run(&timer_event_handler));
     });
 
     let core_ids = core_affinity::get_core_ids().unwrap();
@@ -69,7 +82,7 @@ fn init_scheduler() {
                 core_affinity::set_for_current(core);
             }
             let s = unsafe { &*SCHED };
-            s.event_loop.run(id);
+            run_or_abort("worker", || s.event_loop.run(id));
         });
     }
 }
@@ -266,5 +279,30 @@ impl Scheduler {
     #[inline]
     pub fn get_selector(&self) -> &Selector {
         self.event_loop.get_selector()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The child half runs only when the parent half re-executes this test with the variable set.
+    #[test]
+    #[cfg(unix)]
+    fn a_panic_on_a_scheduler_thread_aborts_the_process() {
+        use std::os::unix::process::ExitStatusExt;
+        const CHILD: &str = "MAY_TEST_SCHEDULER_PANIC";
+        if std::env::var_os(CHILD).is_some() {
+            let _ = std::thread::spawn(|| super::run_or_abort("worker", || panic!("boom"))).join();
+            return; // reached only if the process survived
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "scheduler::tests::a_panic_on_a_scheduler_thread_aborts_the_process",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.signal(), Some(libc::SIGABRT), "{out:?}");
     }
 }
